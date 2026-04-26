@@ -1,0 +1,670 @@
+```react
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInWithCustomToken, 
+  signInAnonymously, 
+  onAuthStateChanged,
+  signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  setDoc, 
+  onSnapshot
+} from 'firebase/firestore';
+import { 
+  Wallet, 
+  CreditCard, 
+  Users, 
+  ArrowUpCircle, 
+  ArrowDownCircle, 
+  History, 
+  Trash2,
+  TrendingUp,
+  ShieldCheck,
+  Settings2,
+  ChevronDown,
+  ChevronRight,
+  CalendarDays,
+  Repeat,
+  Plus,
+  LogOut,
+  Lock,
+  BarChart3,
+  PieChart,
+  DollarSign
+} from 'lucide-react';
+
+// --- Firebase 配置 (由環境提供) ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'personal-finance-pro-v1';
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [isLocked, setIsLocked] = useState(true);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [correctPassword] = useState('421524');
+  const [loginError, setLoginError] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  // 核心帳戶數據
+  const [accounts, setAccounts] = useState({ liquid: 0, checking: 0, joint: 0, creditCard: 0 });
+  const [transactions, setTransactions] = useState([]);
+  const [recurringExpenses, setRecurringExpenses] = useState([]);
+  const [processedRecurring, setProcessedRecurring] = useState([]);
+  
+  // App UI 控制
+  const [activeTab, setActiveTab] = useState('overview');
+  const [expandedMonths, setExpandedMonths] = useState({});
+  const [showRecurringManager, setShowRecurringManager] = useState(false);
+  const [editModal, setEditModal] = useState({ show: false, accountKey: '', newValue: '', verifyPass: '' });
+  const [formData, setFormData] = useState({ amount: '', description: '', account: 'liquid', type: 'income' });
+  const [newRecurring, setNewRecurring] = useState({ description: '', amount: '', account: 'liquid' });
+
+  const accountLabels = {
+    liquid: '流動戶口',
+    checking: '支票戶口',
+    joint: '聯名戶口',
+    creditCard: '信用卡'
+  };
+
+  // 1. 初始化 Firebase 驗證 (RULE 3)
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Firebase Auth Error:", err);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 2. 實時雲端同步 (RULE 1)
+  useEffect(() => {
+    if (!user) return;
+    const userDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'financeData', 'main');
+    
+    const unsubscribe = onSnapshot(userDocRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        if (data.accounts) setAccounts(data.accounts);
+        if (data.transactions) setTransactions(data.transactions);
+        if (data.recurringExpenses) setRecurringExpenses(data.recurringExpenses);
+        if (data.processedRecurring) setProcessedRecurring(data.processedRecurring);
+      }
+    }, (error) => {
+      console.error("Firestore Listen Error:", error);
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  const saveToCloud = async (newData) => {
+    if (!user) return;
+    const userDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'financeData', 'main');
+    await setDoc(userDocRef, newData, { merge: true });
+  };
+
+  // 處理每月固定開支
+  useEffect(() => {
+    if (!isLocked && user) {
+      const now = new Date();
+      const currentDay = now.getDate();
+      const currentMonthKey = `${now.getFullYear()}-${now.getMonth() + 1}`;
+      if (currentDay >= 15 && !processedRecurring.includes(currentMonthKey)) {
+        processMonthlyRecurring(currentMonthKey);
+      }
+    }
+  }, [isLocked, user, recurringExpenses]);
+
+  const processMonthlyRecurring = async (monthKey) => {
+    let updatedAccounts = { ...accounts };
+    const newTxs = [];
+    recurringExpenses.forEach(exp => {
+      const amount = parseFloat(exp.amount);
+      if (amount > 0) {
+        if (exp.account === 'creditCard') updatedAccounts.creditCard += amount;
+        else updatedAccounts[exp.account] -= amount;
+        newTxs.push({
+          id: `rec-${monthKey}-${exp.id}`,
+          date: new Date().toLocaleString(),
+          monthKey: monthKey,
+          type: 'expense',
+          account: exp.account,
+          amount: amount,
+          displayDesc: `[自動扣款] ${exp.description}`,
+          isRecurring: true,
+          snapshotBalances: { ...updatedAccounts }
+        });
+      }
+    });
+    await saveToCloud({
+      accounts: updatedAccounts,
+      transactions: [...newTxs, ...transactions],
+      processedRecurring: [...processedRecurring, monthKey]
+    });
+  };
+
+  // 登入邏輯
+  const handleUnlock = (e) => {
+    e.preventDefault();
+    if (passwordInput === correctPassword) {
+      setIsLocked(false);
+      setLoginError(false);
+    } else {
+      setLoginError(true);
+      setTimeout(() => setLoginError(false), 500);
+    }
+    setPasswordInput('');
+  };
+
+  // 餘額校準
+  const handleManualAdjust = async (e) => {
+    e.preventDefault();
+    if (editModal.verifyPass !== correctPassword) {
+      setLoginError(true);
+      setTimeout(() => setLoginError(false), 500);
+      return;
+    }
+    const val = parseFloat(editModal.newValue);
+    if (isNaN(val)) return;
+    let updatedAccounts = { ...accounts, [editModal.accountKey]: val };
+    const calTx = {
+      id: Date.now(),
+      date: new Date().toLocaleString(),
+      monthKey: `${new Date().getFullYear()}-${new Date().getMonth() + 1}`,
+      type: 'calibration',
+      account: editModal.accountKey,
+      amount: val,
+      description: `[校準] ${accountLabels[editModal.accountKey]} 調整為 $${val}`,
+      snapshotBalances: { ...updatedAccounts }
+    };
+    await saveToCloud({
+      accounts: updatedAccounts,
+      transactions: [calTx, ...transactions]
+    });
+    setEditModal({ show: false, accountKey: '', newValue: '', verifyPass: '' });
+  };
+
+  // 刪除交易並回滾餘額
+  const deleteTransaction = async (id) => {
+    const tx = transactions.find(t => t.id === id);
+    if (!tx) return;
+    let updatedAccounts = { ...accounts };
+    if (tx.type !== 'calibration') {
+      if (tx.account === 'creditCard') {
+        if (tx.type === 'income') updatedAccounts.creditCard += tx.amount;
+        else updatedAccounts.creditCard -= tx.amount;
+      } else {
+        if (tx.type === 'income') updatedAccounts[tx.account] -= tx.amount;
+        else updatedAccounts[tx.account] += tx.amount;
+      }
+    }
+    await saveToCloud({
+      accounts: updatedAccounts,
+      transactions: transactions.filter(t => t.id !== id)
+    });
+  };
+
+  // 新增交易
+  const addTransaction = async (e) => {
+    e.preventDefault();
+    const amount = parseFloat(formData.amount);
+    if (isNaN(amount) || amount <= 0) return;
+    let updatedAccounts = { ...accounts };
+    if (formData.account === 'creditCard') {
+      if (formData.type === 'income') updatedAccounts.creditCard = Math.max(0, updatedAccounts.creditCard - amount);
+      else updatedAccounts.creditCard += amount;
+    } else {
+      if (formData.type === 'income') updatedAccounts[formData.account] += amount;
+      else updatedAccounts[formData.account] -= amount;
+    }
+    const newTx = {
+      id: Date.now(),
+      date: new Date().toLocaleString(),
+      monthKey: `${new Date().getFullYear()}-${new Date().getMonth() + 1}`,
+      ...formData,
+      amount,
+      displayDesc: formData.description || (formData.account === 'creditCard' ? (formData.type === 'income' ? '信用卡還款' : '信用卡刷卡') : (formData.type === 'income' ? '收入存入' : '一般支出')),
+      snapshotBalances: { ...updatedAccounts }
+    };
+    await saveToCloud({
+      accounts: updatedAccounts,
+      transactions: [newTx, ...transactions]
+    });
+    setFormData({ ...formData, amount: '', description: '' });
+    setActiveTab('overview');
+  };
+
+  // 統計邏輯 (優化效能)
+  const groupedStats = useMemo(() => {
+    return transactions.reduce((acc, tx) => {
+      if (!acc[tx.monthKey]) {
+        acc[tx.monthKey] = { 
+          list: [], 
+          income: 0, 
+          expense: 0,
+          lastBalances: null,
+          latestId: 0
+        };
+      }
+      acc[tx.monthKey].list.push(tx);
+      if (tx.id > acc[tx.monthKey].latestId) {
+        acc[tx.monthKey].latestId = tx.id;
+        acc[tx.monthKey].lastBalances = tx.snapshotBalances || acc[tx.monthKey].lastBalances;
+      }
+      if (tx.type === 'income') acc[tx.monthKey].income += tx.amount;
+      else if (tx.type === 'expense') acc[tx.monthKey].expense += tx.amount;
+      return acc;
+    }, {});
+  }, [transactions]);
+
+  const totalBalance = accounts.liquid + accounts.checking + accounts.joint - accounts.creditCard;
+
+  if (loading) return (
+    <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-6 text-white">
+      <div className="w-16 h-16 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mb-4"></div>
+      <p className="text-sm font-black tracking-widest uppercase opacity-40">初始化雲端環境...</p>
+    </div>
+  );
+
+  if (isLocked) return (
+    <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-white rounded-[3rem] p-10 shadow-2xl">
+        <div className="flex flex-col items-center">
+          <div className="w-20 h-20 bg-indigo-50 text-indigo-600 rounded-3xl flex items-center justify-center mb-6">
+            <ShieldCheck size={40} />
+          </div>
+          <h1 className="text-2xl font-black text-slate-800 mb-2">錢包已鎖定</h1>
+          <p className="text-xs text-slate-400 font-bold mb-8 uppercase tracking-widest">請輸入安全密碼以繼續</p>
+        </div>
+        
+        <form onSubmit={handleUnlock} className="space-y-6">
+          <input 
+            type="password" inputMode="numeric" value={passwordInput}
+            onChange={(e) => setPasswordInput(e.target.value)}
+            placeholder="••••••"
+            className={`w-full bg-slate-50 border ${loginError ? 'border-red-500 animate-bounce' : 'border-slate-100'} rounded-3xl py-6 text-center text-4xl tracking-[0.4em] font-black outline-none transition-all`}
+            autoFocus
+          />
+          <button type="submit" className="w-full bg-indigo-600 text-white font-black py-5 rounded-3xl shadow-xl hover:bg-indigo-700 active:scale-95 transition-all text-lg">
+            解鎖 App
+          </button>
+        </form>
+        
+        <div className="mt-10 text-center">
+          <button onClick={() => signOut(auth)} className="text-[10px] font-black text-slate-300 hover:text-indigo-500 uppercase flex items-center justify-center gap-2 mx-auto">
+            <LogOut size={12} /> 切換使用者
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-28 font-sans selection:bg-indigo-100">
+      {/* 頂部資產面板 */}
+      <header className="bg-slate-900 text-white p-8 pb-32 rounded-b-[4rem] shadow-2xl relative overflow-hidden">
+        <div className="absolute top-0 right-0 w-64 h-64 bg-indigo-600/20 rounded-full blur-3xl -mr-20 -mt-20"></div>
+        <div className="max-w-4xl mx-auto flex justify-between items-start relative z-10">
+          <div>
+            <div className="flex items-center gap-2 opacity-50 mb-1">
+              <TrendingUp size={14} />
+              <span className="text-[10px] font-black uppercase tracking-widest">淨資產 (Net Worth)</span>
+            </div>
+            <h2 className="text-5xl font-black tracking-tighter flex items-baseline">
+              <span className="text-indigo-400 text-2xl mr-1 font-bold">$</span>
+              {totalBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+            </h2>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => setIsLocked(true)} className="p-4 bg-white/10 backdrop-blur-md rounded-2xl border border-white/5 hover:bg-white/20 transition-all">
+              <Lock size={20} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-4xl mx-auto p-4 space-y-6 -mt-20 relative z-20">
+        {/* 四大帳戶卡片 */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <AccountCard label="流動戶口" val={accounts.liquid} icon={<Wallet size={20}/>} color="blue" onEdit={() => setEditModal({ show: true, accountKey: 'liquid', newValue: accounts.liquid, verifyPass: '' })} />
+          <AccountCard label="支票戶口" val={accounts.checking} icon={<History size={20}/>} color="emerald" onEdit={() => setEditModal({ show: true, accountKey: 'checking', newValue: accounts.checking, verifyPass: '' })} />
+          <AccountCard label="聯名戶口" val={accounts.joint} icon={<Users size={20}/>} color="purple" onEdit={() => setEditModal({ show: true, accountKey: 'joint', newValue: accounts.joint, verifyPass: '' })} />
+          <AccountCard label="信用卡(欠)" val={accounts.creditCard} isDebt icon={<CreditCard size={20}/>} color="rose" onEdit={() => setEditModal({ show: true, accountKey: 'creditCard', newValue: accounts.creditCard, verifyPass: '' })} />
+        </div>
+
+        {/* 導覽切換 */}
+        <div className="flex bg-white/80 backdrop-blur-xl rounded-[2rem] shadow-sm border border-slate-200/50 p-1.5 sticky top-4 z-30">
+          {['overview', 'income', 'expense', 'history'].map((tab) => (
+            <button key={tab} onClick={() => setActiveTab(tab)} className={`flex-1 py-3 rounded-2xl text-[11px] font-black transition-all capitalize tracking-tight ${activeTab === tab ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:bg-slate-50'}`}>
+              {tab === 'overview' ? '首頁明細' : tab === 'income' ? '存入還款' : tab === 'expense' ? '支出刷卡' : '歷史統計'}
+            </button>
+          ))}
+        </div>
+
+        {/* 內容區 */}
+        <div className="bg-white rounded-[3rem] shadow-xl border border-slate-100 p-6 md:p-8 min-h-[500px]">
+          {activeTab === 'overview' && (
+            <div className="space-y-6">
+              <div className="flex justify-between items-center px-2">
+                <h3 className="text-lg font-black text-slate-800 flex items-center gap-2">
+                  <History size={18} className="text-indigo-500" /> 最近交易紀錄
+                </h3>
+              </div>
+              <div className="divide-y divide-slate-50">
+                {transactions.length === 0 ? (
+                  <div className="py-24 text-center">
+                    <div className="bg-slate-50 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4 text-slate-200"><Plus size={32}/></div>
+                    <p className="text-slate-300 font-bold uppercase text-xs tracking-widest">點擊分頁開始記帳</p>
+                  </div>
+                ) : transactions.slice(0, 15).map(t => <TransactionRow key={t.id} t={t} labels={accountLabels} onDelete={deleteTransaction} />)}
+              </div>
+            </div>
+          )}
+
+          {(activeTab === 'income' || activeTab === 'expense') && (
+            <form onSubmit={addTransaction} className="max-w-lg mx-auto space-y-8 py-6">
+              <div className="text-center">
+                <div className={`inline-flex p-4 rounded-3xl mb-4 ${activeTab === 'income' ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}`}>
+                  {activeTab === 'income' ? <ArrowUpCircle size={40}/> : <ArrowDownCircle size={40}/>}
+                </div>
+                <h2 className="text-2xl font-black text-slate-800">
+                  {activeTab === 'income' ? '新增收入 / 還款' : '新增支出 / 刷卡'}
+                </h2>
+              </div>
+
+              <div className="space-y-6">
+                <div className="relative">
+                  <span className="absolute left-6 top-1/2 -translate-y-1/2 text-2xl font-bold text-slate-300">$</span>
+                  <input 
+                    type="number" value={formData.amount} 
+                    onChange={(e) => setFormData({...formData, amount: e.target.value})} 
+                    placeholder="0.00" step="0.01" required 
+                    className="w-full pl-12 pr-6 py-6 bg-slate-50 border-2 border-transparent focus:border-indigo-500 focus:bg-white rounded-3xl outline-none text-4xl font-black transition-all" 
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black text-slate-400 uppercase ml-2">選擇帳戶</label>
+                    <select value={formData.account} onChange={(e) => setFormData({...formData, account: e.target.value})} className="w-full p-4 bg-slate-50 rounded-2xl outline-none text-sm font-black appearance-none border-2 border-transparent focus:border-indigo-500">
+                      {Object.entries(accountLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                    </select>
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black text-slate-400 uppercase ml-2">項目說明</label>
+                    <input type="text" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} placeholder="例如: 午餐, 薪水..." className="w-full p-4 bg-slate-50 rounded-2xl outline-none text-sm font-bold border-2 border-transparent focus:border-indigo-500" />
+                  </div>
+                </div>
+              </div>
+
+              <button type="submit" onClick={() => setFormData(prev => ({...prev, type: activeTab}))} className={`w-full py-6 rounded-[2rem] font-black text-white shadow-xl active:scale-95 transition-all text-xl ${activeTab === 'income' ? 'bg-emerald-500 shadow-emerald-200' : 'bg-rose-500 shadow-rose-200'}`}>
+                確認儲存
+              </button>
+            </form>
+          )}
+
+          {activeTab === 'history' && (
+            <div className="space-y-8">
+              {/* 自動扣款管理 */}
+              <div className="bg-indigo-50 p-6 rounded-[2.5rem] border border-indigo-100 flex items-center justify-between">
+                <div className="flex items-center gap-4">
+                  <div className="p-3 bg-white text-indigo-600 rounded-2xl shadow-sm"><Repeat size={24} /></div>
+                  <div>
+                    <h4 className="text-sm font-black text-slate-800">每月固定支出</h4>
+                    <p className="text-[9px] text-slate-500 font-bold uppercase tracking-tighter italic">自動化任務處理</p>
+                  </div>
+                </div>
+                <button onClick={() => setShowRecurringManager(!showRecurringManager)} className="bg-indigo-600 text-white px-5 py-3 rounded-2xl text-[10px] font-black hover:bg-indigo-700 transition-colors">
+                  {showRecurringManager ? '收起管理' : '管理固定項目'}
+                </button>
+              </div>
+
+              {showRecurringManager && (
+                <div className="bg-slate-50 p-6 rounded-[2.5rem] space-y-4 border border-slate-200/50">
+                  <form onSubmit={async (e) => {
+                    e.preventDefault();
+                    if(!newRecurring.description || !newRecurring.amount) return;
+                    const updated = [...recurringExpenses, { ...newRecurring, id: Date.now(), amount: parseFloat(newRecurring.amount) }];
+                    await saveToCloud({ recurringExpenses: updated });
+                    setNewRecurring({ description: '', amount: '', account: 'liquid' });
+                  }} className="flex flex-col md:flex-row gap-2">
+                    <input type="text" placeholder="描述" className="flex-[2] p-4 rounded-xl bg-white text-xs font-bold outline-none border border-slate-200" value={newRecurring.description} onChange={e => setNewRecurring({...newRecurring, description: e.target.value})}/>
+                    <input type="number" placeholder="金額" className="flex-1 p-4 rounded-xl bg-white text-xs font-bold outline-none border border-slate-200" value={newRecurring.amount} onChange={e => setNewRecurring({...newRecurring, amount: e.target.value})}/>
+                    <select className="flex-1 p-4 rounded-xl bg-white text-xs font-bold outline-none border border-slate-200" value={newRecurring.account} onChange={e => setNewRecurring({...newRecurring, account: e.target.value})}>
+                      {Object.entries(accountLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                    </select>
+                    <button type="submit" className="bg-slate-900 text-white p-4 rounded-xl flex items-center justify-center transition-colors hover:bg-slate-800"><Plus size={20}/></button>
+                  </form>
+                  <div className="space-y-2 max-h-60 overflow-y-auto">
+                    {recurringExpenses.map(exp => (
+                      <div key={exp.id} className="flex items-center justify-between p-4 bg-white rounded-2xl border border-slate-100">
+                        <div>
+                          <p className="text-xs font-black text-slate-700">{exp.description}</p>
+                          <p className="text-[9px] text-indigo-500 font-black uppercase tracking-tighter">{accountLabels[exp.account]}</p>
+                        </div>
+                        <div className="flex items-center gap-4">
+                          <span className="text-sm font-black text-rose-500">-${exp.amount.toLocaleString()}</span>
+                          <button onClick={async () => {
+                            const updated = recurringExpenses.filter(i => i.id !== exp.id);
+                            await saveToCloud({ recurringExpenses: updated });
+                          }} className="text-slate-200 hover:text-rose-500 transition-colors"><Trash2 size={16} /></button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 每月統計摺疊 */}
+              <div className="space-y-4">
+                <h2 className="text-xl font-black text-slate-800 px-2 flex items-center gap-2">
+                  <BarChart3 size={22} className="text-indigo-600" /> 財富歷史分析
+                </h2>
+                
+                {Object.keys(groupedStats).sort((a,b) => b.localeCompare(a)).map(monthKey => {
+                  const data = groupedStats[monthKey];
+                  const [year, month] = monthKey.split('-');
+                  const isExpanded = expandedMonths[monthKey];
+                  const balances = data.lastBalances;
+
+                  return (
+                    <div key={monthKey} className="overflow-hidden border border-slate-100 rounded-[2.5rem] bg-slate-50/20 transition-all shadow-sm hover:shadow-md">
+                      <button onClick={() => setExpandedMonths({...expandedMonths, [monthKey]: !isExpanded})} className="w-full flex items-center justify-between p-6 bg-white hover:bg-slate-50 transition-all">
+                        <div className="flex items-center gap-4">
+                          <div className="p-3 bg-indigo-50 text-indigo-600 rounded-2xl shadow-inner"><CalendarDays size={22} /></div>
+                          <div className="text-left">
+                            <h4 className="text-lg font-black text-slate-800">{year}年 {month}月</h4>
+                            <p className="text-[10px] text-slate-400 font-bold uppercase tracking-[0.2em]">{data.list.length} TRANSACTIONS</p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-6">
+                          <div className="hidden md:flex gap-6 text-right">
+                            <div className="text-emerald-600 font-black text-xs">+${data.income.toLocaleString()}</div>
+                            <div className="text-rose-600 font-black text-xs">-${data.expense.toLocaleString()}</div>
+                          </div>
+                          {isExpanded ? <ChevronDown className="text-slate-300" /> : <ChevronRight className="text-slate-300" />}
+                        </div>
+                      </button>
+                      
+                      {isExpanded && (
+                        <div className="bg-white border-t border-slate-50 animate-in slide-in-from-top-2 duration-300">
+                          {/* 統計大看板 */}
+                          <div className="p-6 md:p-8 bg-slate-50/60">
+                            <div className="flex items-center gap-2 mb-6">
+                              <PieChart size={16} className="text-indigo-500" />
+                              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">MONTHLY SNAPSHOT</span>
+                            </div>
+                            
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+                              {/* 當月金流 */}
+                              <div className="bg-white p-6 rounded-[2rem] border border-slate-200/50 shadow-sm flex flex-col justify-center gap-4">
+                                <div className="flex justify-between items-center">
+                                  <span className="text-[11px] font-black text-slate-400 uppercase">總存款</span>
+                                  <span className="text-lg font-black text-emerald-600">+${data.income.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                                </div>
+                                <div className="h-px bg-slate-50"></div>
+                                <div className="flex justify-between items-center">
+                                  <span className="text-[11px] font-black text-slate-400 uppercase">總支出</span>
+                                  <span className="text-lg font-black text-rose-600">-${data.expense.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                                </div>
+                              </div>
+
+                              {/* 期末結餘 */}
+                              <div className="bg-white p-6 rounded-[2rem] border border-slate-200/50 shadow-sm">
+                                <p className="text-[10px] font-black text-slate-400 uppercase mb-4 text-center tracking-widest">月底各戶結餘快照</p>
+                                <div className="space-y-2">
+                                  {balances ? (
+                                    <>
+                                      {Object.entries(balances).filter(([k]) => k !== 'creditCard').map(([key, val]) => (
+                                        <div key={key} className="flex justify-between items-center">
+                                          <span className="text-[11px] font-bold text-slate-400">{accountLabels[key]}</span>
+                                          <span className="text-sm font-black text-slate-700">${val.toLocaleString()}</span>
+                                        </div>
+                                      ))}
+                                      <div className="pt-2 mt-2 border-t border-dashed border-slate-200 flex justify-between items-center">
+                                        <span className="text-[11px] font-black text-indigo-600 uppercase">三戶總結餘</span>
+                                        <span className="text-md font-black text-indigo-600">${(balances.liquid + balances.checking + balances.joint).toLocaleString()}</span>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <p className="text-center py-6 text-slate-300 italic text-[10px]">無結算數據</p>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 mb-4">
+                              <History size={16} className="text-slate-400" />
+                              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">DETAILED LOGS</span>
+                            </div>
+                            <div className="space-y-1 bg-white rounded-3xl p-2 border border-slate-100">
+                              {data.list.map(t => <TransactionRow key={t.id} t={t} labels={accountLabels} onDelete={deleteTransaction} />)}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* 校準 Modal */}
+      {editModal.show && (
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-50 flex items-center justify-center p-6">
+          <div className="bg-white w-full max-w-sm rounded-[3rem] p-10 border border-slate-100 shadow-2xl animate-in zoom-in-95 duration-200">
+            <h3 className="text-xl font-black text-slate-800 mb-6 flex items-center gap-3">
+              <Settings2 className="text-indigo-500" /> 餘額校準
+            </h3>
+            <form onSubmit={handleManualAdjust} className="space-y-6">
+              <div className="space-y-2">
+                <label className="text-[10px] font-black text-slate-400 uppercase ml-2">修正後餘額</label>
+                <input 
+                  type="number" step="0.01" value={editModal.newValue} 
+                  onChange={(e) => setEditModal({...editModal, newValue: e.target.value})} 
+                  className="w-full p-5 bg-slate-50 border-none rounded-3xl text-3xl font-black outline-none focus:bg-white focus:ring-2 ring-indigo-500 transition-all" 
+                  autoFocus 
+                />
+              </div>
+              <div className="bg-amber-50 p-6 rounded-3xl border border-amber-100">
+                <p className="text-[10px] font-black text-amber-700 uppercase mb-3 text-center tracking-widest">請輸入 PIN 碼授權</p>
+                <input 
+                  type="password" inputMode="numeric"
+                  value={editModal.verifyPass} 
+                  onChange={(e) => setEditModal({...editModal, verifyPass: e.target.value})} 
+                  placeholder="••••••" 
+                  className="w-full p-4 bg-white border border-amber-200 rounded-2xl text-center text-xl tracking-[0.5em] font-black outline-none" 
+                />
+              </div>
+              <div className="flex gap-4">
+                <button type="button" onClick={() => setEditModal({ show: false, accountKey: '', newValue: '', verifyPass: '' })} className="flex-1 py-4 text-slate-400 font-black hover:bg-slate-50 rounded-2xl transition-all">取消</button>
+                <button type="submit" className="flex-1 py-4 bg-slate-900 text-white font-black rounded-2xl shadow-xl active:scale-95 transition-all">確認</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// 小組件: 帳戶卡片
+const AccountCard = ({ label, val, icon, color, isDebt, onEdit }) => {
+  const colors = { 
+    blue: 'bg-blue-50 text-blue-600', 
+    emerald: 'bg-emerald-50 text-emerald-600', 
+    purple: 'bg-purple-50 text-purple-600', 
+    rose: 'bg-rose-50 text-rose-600' 
+  };
+  return (
+    <div className="bg-white p-6 rounded-[2.5rem] shadow-sm border border-slate-200/50 transition-all hover:shadow-lg active:scale-[0.98]">
+      <div className="flex justify-between items-start mb-5">
+        <div className={`p-3.5 rounded-2xl ${colors[color]}`}>{icon}</div>
+        <button onClick={onEdit} className="p-2 text-slate-200 hover:text-indigo-600 transition-colors">
+          <Settings2 size={16} />
+        </button>
+      </div>
+      <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mb-1.5">{label}</p>
+      <p className={`text-xl font-black tracking-tight ${isDebt && val > 0 ? 'text-rose-500' : 'text-slate-800'}`}>
+        ${val.toLocaleString(undefined, { minimumFractionDigits: 0 })}
+      </p>
+    </div>
+  );
+};
+
+// 小組件: 交易列
+const TransactionRow = ({ t, labels, onDelete }) => {
+  const isInc = t.type === 'income';
+  const isCal = t.type === 'calibration';
+  const isRec = t.isRecurring;
+  return (
+    <div className="flex items-center justify-between p-5 group hover:bg-slate-50 transition-all rounded-[1.5rem]">
+      <div className="flex items-center gap-4">
+        <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-bold shadow-sm ${isCal ? 'bg-slate-100 text-slate-400' : isInc ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}`}>
+          {isCal ? <Settings2 size={18}/> : isInc ? <ArrowUpCircle size={22}/> : isRec ? <Repeat size={18} /> : <ArrowDownCircle size={22}/>}
+        </div>
+        <div>
+          <p className="font-black text-slate-800 text-sm mb-0.5 leading-none">{t.displayDesc || t.description}</p>
+          <div className="flex items-center gap-2">
+            <span className="text-[9px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-lg font-black uppercase tracking-tighter">{labels[t.account]}</span>
+            <span className="text-[9px] text-slate-300 font-bold">{t.date.split(' ')[0]}</span>
+          </div>
+        </div>
+      </div>
+      <div className="flex items-center gap-3">
+        <p className={`text-sm font-black ${isCal ? 'text-slate-400' : isInc ? 'text-emerald-600' : 'text-rose-600'}`}>
+          {isCal ? '' : isInc ? '+' : '-'}${t.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+        </p>
+        {!isRec && (
+          <button onClick={() => onDelete(t.id)} className="p-2 text-slate-100 hover:text-rose-500 opacity-0 group-hover:opacity-100 transition-all">
+            <Trash2 size={14} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default App;
+
+```
